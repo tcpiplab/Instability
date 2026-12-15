@@ -11,6 +11,10 @@ Scope types understood:
 Two tiers of tool are checked. Scanning tools are always held to the scope
 above. Diagnostic tools such as ping and traceroute are held to the same scope
 unless the file carries the line "*Diagnostics scope: any host*".
+
+Authorizations are read only from the "## In-Scope Targets" section. Anything
+listed under "## Out-of-Scope" is refused for every tool, whatever else the file
+says.
 See docs/mcp_output_and_diagnostic_scope_srd.md.
 """
 
@@ -24,21 +28,89 @@ from config import TARGET_SCOPE_FILE, PRIVATE_NETWORK_RANGES
 # The only value of the "*Diagnostics scope: ...*" line that widens diagnostics
 DIAGNOSTICS_ANY_HOST_VALUE = "any host"
 
+# Level-two headings of target_scope.md that the parser reads targets from
+IN_SCOPE_HEADING = "In-Scope Targets"
+OUT_OF_SCOPE_HEADING = "Out-of-Scope"
+
+_IPV4_PATTERN = r'(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)'
+
+# A range anywhere in a section, e.g. "192.168.1.0/24"
+_CIDR_PATTERN = re.compile(r'\b' + _IPV4_PATTERN + r'/(?:[0-9]|[12]\d|3[0-2])\b')
+
+# An address at the start of a list line in bold, e.g. "- **203.0.113.10** - note"
+_LISTED_IP_PATTERN = re.compile(
+    r'^\s*-\s*\*\*(' + _IPV4_PATTERN + r')\*\*', re.MULTILINE
+)
+
+# A hostname in the same list-line form. A dot is required so that a one-word
+# bold label such as "- **Notes** - ..." is not read as a hostname.
+_LISTED_HOSTNAME_PATTERN = re.compile(
+    r'^\s*-\s*\*\*([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\.?\*\*', re.MULTILINE
+)
+
 
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
 
+def _section_text(scope_text: str, heading: str) -> str:
+    """
+    Return the body of one level-two section of the scope file.
+
+    Args:
+        scope_text: Full text of target_scope.md.
+        heading   : Heading text without the leading "## ".
+
+    Returns:
+        The text from the heading to the next level-two heading or the end of
+        the file, or an empty string when the heading is absent.
+    """
+    section_pattern = re.compile(
+        r'^##[ \t]+' + re.escape(heading) + r'[ \t]*$(.*?)(?=^##[ \t]|\Z)',
+        re.MULTILINE | re.DOTALL | re.IGNORECASE,
+    )
+    match = section_pattern.search(scope_text)
+    return match.group(1) if match else ""
+
+
+def _parse_listed_targets(section_text: str) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Extract the ranges, addresses and hostnames written in one section.
+
+    Args:
+        section_text: Body of one section, from _section_text().
+
+    Returns:
+        Tuple of (cidr_ranges, ip_addresses, hostnames). Hostnames are lowercase
+        without a trailing dot.
+    """
+    cidr_ranges = _CIDR_PATTERN.findall(section_text)
+    ip_addresses = _LISTED_IP_PATTERN.findall(section_text)
+    hostnames = [
+        _normalize_hostname(name)
+        for name in _LISTED_HOSTNAME_PATTERN.findall(section_text)
+        if name not in ip_addresses
+    ]
+    return cidr_ranges, ip_addresses, hostnames
+
+
 def load_scope_config() -> Dict:
     """
     Parse target_scope.md and return a structured scope configuration.
 
+    Authorized targets are read only from the "## In-Scope Targets" section, so
+    a host that is merely mentioned elsewhere in the file authorizes nothing.
+    Targets written under "## Out-of-Scope" are returned as exclusions.
+
     Returns:
         Dict with keys:
             scope_type           : str  - raw scope type string from the file header
-            cidr_ranges          : list - explicit CIDR ranges extracted from the doc
+            cidr_ranges          : list - authorized CIDR ranges
             explicit_ips         : list - individually authorized IPv4 addresses
             explicit_hostnames   : list - individually authorized hostnames, lowercase
+            excluded_cidrs       : list - CIDR ranges that are always refused
+            excluded_ips         : list - IPv4 addresses that are always refused
+            excluded_hostnames   : list - hostnames that are always refused, lowercase
             diagnostics_any_host : bool - True when diagnostic tools may target any host
             local_only           : bool - True when scope_type is "local network only"
             loaded               : bool - False if the file could not be read
@@ -48,6 +120,9 @@ def load_scope_config() -> Dict:
         "cidr_ranges": [],
         "explicit_ips": [],
         "explicit_hostnames": [],
+        "excluded_cidrs": [],
+        "excluded_ips": [],
+        "excluded_hostnames": [],
         "diagnostics_any_host": False,
         "local_only": True,
         "loaded": False,
@@ -64,37 +139,17 @@ def load_scope_config() -> Dict:
 
         config["local_only"] = "local network only" == config["scope_type"]
 
-        # Extract explicit CIDR ranges (e.g. "192.168.1.0/24")
-        cidr_pattern = re.compile(
-            r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}'
-            r'(?:25[0-5]|2[0-4]\d|[01]?\d\d?)'
-            r'/(?:[0-9]|[12]\d|3[0-2])\b'
-        )
-        config["cidr_ranges"] = cidr_pattern.findall(scope_text)
+        (
+            config["cidr_ranges"],
+            config["explicit_ips"],
+            config["explicit_hostnames"],
+        ) = _parse_listed_targets(_section_text(scope_text, IN_SCOPE_HEADING))
 
-        # Extract standalone IP addresses (without CIDR suffix) listed as targets.
-        # Only captures IPs that appear on lines under "Authorized External Targets"
-        # or "Specific Targets" sections to avoid matching IPs in the Out-of-Scope
-        # or other metadata sections.
-        plain_ip_pattern = re.compile(
-            r'^\s*-\s*\*\*'
-            r'((?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?))'
-            r'\*\*',
-            re.MULTILINE,
-        )
-        config["explicit_ips"] = plain_ip_pattern.findall(scope_text)
-
-        # Hostnames use the same list-line form as addresses: "- **host.example** - note".
-        # A dot is required so that a one-word bold label is not read as a hostname.
-        hostname_line_pattern = re.compile(
-            r'^\s*-\s*\*\*([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\.?\*\*',
-            re.MULTILINE,
-        )
-        config["explicit_hostnames"] = [
-            _normalize_hostname(name)
-            for name in hostname_line_pattern.findall(scope_text)
-            if name not in config["explicit_ips"]
-        ]
+        (
+            config["excluded_cidrs"],
+            config["excluded_ips"],
+            config["excluded_hostnames"],
+        ) = _parse_listed_targets(_section_text(scope_text, OUT_OF_SCOPE_HEADING))
 
         diagnostics_match = re.search(
             r'^\*Diagnostics scope:\s*(.+?)\*\s*$', scope_text, re.MULTILINE
@@ -175,6 +230,41 @@ def _is_in_cidr_list(target: str, cidr_ranges: List[str]) -> bool:
     return False
 
 
+def _find_exclusion(target: str, scope_config: Dict[str, Any]) -> Optional[str]:
+    """
+    Find the Out-of-Scope entry that a target touches, if any.
+
+    An address or range is excluded when it overlaps an excluded address or
+    range, so a sweep of a network that contains one excluded host is refused.
+    A hostname is excluded when the literal hostname is listed.
+
+    Args:
+        target      : IP address, CIDR, or hostname supplied to a tool.
+        scope_config: Scope config dict from load_scope_config().
+
+    Returns:
+        The matching Out-of-Scope entry, or None when the target touches none.
+    """
+    if _normalize_hostname(target) in scope_config.get("excluded_hostnames", []):
+        return _normalize_hostname(target)
+
+    try:
+        target_network = ipaddress.ip_network(target, strict=False)
+    except ValueError:
+        return None
+
+    excluded = scope_config.get("excluded_ips", []) + scope_config.get("excluded_cidrs", [])
+    for entry in excluded:
+        try:
+            excluded_network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if target_network.version == excluded_network.version and \
+                target_network.overlaps(excluded_network):
+            return entry
+    return None
+
+
 def _is_hostname_in_scope(hostname: str, scope_config: Dict[str, Any]) -> Tuple[bool, str]:
     """
     Check a hostname against the hostnames the operator listed in the scope file.
@@ -211,8 +301,9 @@ def is_target_in_scope(
     """
     Determine whether *target* is within the authorized engagement scope.
 
-    A hostname is in scope only when the operator listed that hostname in the
-    scope file. Hostnames are never resolved here.
+    A target listed under "Out-of-Scope" is refused first, for every caller. A
+    hostname is in scope only when the operator listed that hostname under
+    "In-Scope Targets". Hostnames are never resolved here.
 
     Args:
         target      : IP address, CIDR, or hostname to check.
@@ -228,6 +319,13 @@ def is_target_in_scope(
     """
     if scope_config is None:
         scope_config = load_scope_config()
+
+    excluded_by = _find_exclusion(target, scope_config)
+    if excluded_by is not None:
+        return False, (
+            f"Target '{target}' is refused because target_scope.md lists "
+            f"'{excluded_by}' under 'Out-of-Scope'"
+        )
 
     if diagnostic and scope_config.get("diagnostics_any_host"):
         return True, (
@@ -340,6 +438,10 @@ def get_scope_summary() -> str:
         )
 
     summary = f"{diagnostics} {scanning}"
+
+    excluded = config["excluded_cidrs"] + config["excluded_ips"] + config["excluded_hostnames"]
+    if excluded:
+        summary += f" Every tool is refused for the excluded targets {_join_names(excluded)}."
     if not config["loaded"]:
         summary += " The file target_scope.md could not be read, so the default scope applies."
     return summary

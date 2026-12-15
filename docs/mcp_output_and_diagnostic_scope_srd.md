@@ -69,13 +69,16 @@ permits private addresses and the public addresses listed in
 `test_port_connectivity` are in the `NETWORK_DIAGNOSTICS` category, so the
 policy written for port scanning also governs a single ping.
 
-### 2.5 Two holes in the same check
+### 2.5 Three holes in the same check
 
 - **Hostnames are never checked.** `is_target_in_scope` returns "in scope" for
   any target that is not an IPv4 address. `nmap_scan` therefore accepts any
   hostname on the internet.
 - **The `network` parameter is never checked.** `_TARGET_PARAMS` does not
   contain the name `network`, so `network_discovery` accepts any public range.
+- **Authorizations are read from the whole file.** `load_scope_config` collects
+  ranges and bold list-line addresses wherever they appear. An address written
+  in bold under "Out-of-Scope" in order to exclude it is therefore authorized.
 
 ### 2.6 The scope functions are exposed as tools by accident
 
@@ -205,7 +208,27 @@ unlisted hostname is refused after the change and is accepted today. That
 includes local names such as a router's hostname, which must be listed or
 scanned by address.
 
-### 5.4 The model is offered one scope tool, and the tool is accurate
+### 5.4 Authorizations come from one section, and exclusions win
+
+`load_scope_config` reads authorized ranges, addresses and hostnames only from
+the body of the `## In-Scope Targets` section. A file with no such section
+authorizes no public target.
+
+The same three forms written in the body of the `## Out-of-Scope` section are
+exclusions, returned under the keys `excluded_cidrs`, `excluded_ips` and
+`excluded_hostnames`. `is_target_in_scope` checks exclusions before anything
+else:
+
+- An address or range is refused when it overlaps an excluded address or range.
+  A sweep of a network that contains one excluded host is therefore refused.
+- A hostname is refused when the literal hostname is excluded.
+
+An exclusion applies to diagnostic tools as well as scanning tools, and applies
+even when the same target is also listed under `## In-Scope Targets`.
+
+Targets mentioned in any other section of the file have no effect.
+
+### 5.5 The model is offered one scope tool, and the tool is accurate
 
 `core/scope_enforcement.py` gains a `get_module_tools` function that registers
 `get_scope_summary` only. `load_scope_config` and `is_target_in_scope` are no
@@ -213,9 +236,10 @@ longer offered to the model.
 
 `get_scope_summary` states three things in every case: whether connectivity
 diagnostics may target any host, whether private addresses may be scanned, and
-which public addresses and hostnames may be scanned.
+which public addresses and hostnames may be scanned. The summary also names the
+excluded targets when the scope file has any.
 
-### 5.5 Smaller corrections
+### 5.6 Smaller corrections
 
 - The description of `test_port_connectivity` becomes "Test whether a TCP port
   on a host accepts connections. UDP is not tested."
@@ -243,6 +267,8 @@ diagnostics restricted.
 | Diagnostics line absent or misspelled | Diagnostic tools are held to the scanning scope, as today. |
 | DNS is down and a scanning tool is given a listed hostname | In scope, because the check makes no DNS lookup. |
 | A scanning tool is given an unlisted hostname | Out of scope, with a message naming the list format to use. |
+| A target is listed under both In-Scope Targets and Out-of-Scope | Refused. The exclusion wins. |
+| The scope file has no In-Scope Targets section | No public target is authorized. Private addresses follow the scope type, as today. |
 | A tool returns a value that is not JSON serializable | The formatter falls back to the string form of the result, as today. |
 | A tool returns a dictionary with no recognized keys | The whole dictionary is printed as JSON. |
 
@@ -273,6 +299,11 @@ configurations built in the test:
 - A listed hostname is in scope for a scanning tool, regardless of case.
 - An unlisted hostname is refused for a scanning tool and accepted for a
   diagnostic tool when the diagnostics line is present.
+- An address, a range and a hostname written under Out-of-Scope authorize
+  nothing and are refused for diagnostic and scanning tools alike.
+- A private range that contains an excluded host is refused.
+- An exclusion wins over an In-Scope listing of the same target.
+- Targets written outside both sections are ignored.
 - `get_scope_summary` mentions the local network in mixed scope.
 
 Manual check by the operator after the change: restart the MCP server, then ask

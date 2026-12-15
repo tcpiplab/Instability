@@ -5,7 +5,8 @@ Tests for the target scope policy.
 The policy has two tiers. Scanning tools are always held to the hosts the
 operator authorized. Diagnostic tools such as ping are held to the same hosts
 unless the scope file allows diagnostics against any host. These tests cover
-both tiers, the literal hostname check, and the scope summary.
+both tiers, the literal hostname check, the precedence of the Out-of-Scope
+section, and the scope summary.
 
 Offline: scope files are written to a temporary directory and no tool is
 executed. See docs/mcp_output_and_diagnostic_scope_srd.md.
@@ -43,6 +44,13 @@ SCOPE_FILE_TEMPLATE = """# Pentesting Target Scope
 ## Out-of-Scope
 - **Neighbor networks** - No authorization
 - **Notes** - A one-word bold label that is not a hostname
+- **192.0.2.50** - A host that must never be touched
+- **vpn.corp.example** - Separate authorization required
+The lab range 198.18.0.0/24 is also excluded.
+
+## Notes and Comments
+- **192.0.2.99** - An address that is only mentioned
+- **mentioned.example.net** - A hostname that is only mentioned
 """
 
 DIAGNOSTICS_LINE = "*Diagnostics scope: any host*\n"
@@ -55,6 +63,9 @@ def make_config(diagnostics_any_host: bool) -> Dict[str, Any]:
         "cidr_ranges": [],
         "explicit_ips": ["203.0.113.10"],
         "explicit_hostnames": ["scan.example.org"],
+        "excluded_cidrs": [],
+        "excluded_ips": [],
+        "excluded_hostnames": [],
         "diagnostics_any_host": diagnostics_any_host,
         "local_only": False,
         "loaded": True,
@@ -104,6 +115,36 @@ class ScopeFileParsingTests(unittest.TestCase):
         config = self.load(DIAGNOSTICS_LINE)
         self.assertNotIn("198.51.100.7", config["explicit_ips"])
         self.assertNotIn("www.example.com", config["explicit_hostnames"])
+
+    def test_out_of_scope_entries_authorize_nothing(self) -> None:
+        config = self.load(DIAGNOSTICS_LINE)
+        self.assertNotIn("192.0.2.50", config["explicit_ips"])
+        self.assertNotIn("vpn.corp.example", config["explicit_hostnames"])
+        self.assertEqual(config["cidr_ranges"], [])
+
+    def test_out_of_scope_entries_are_read_as_exclusions(self) -> None:
+        config = self.load(DIAGNOSTICS_LINE)
+        self.assertEqual(config["excluded_ips"], ["192.0.2.50"])
+        self.assertEqual(config["excluded_hostnames"], ["vpn.corp.example"])
+        self.assertEqual(config["excluded_cidrs"], ["198.18.0.0/24"])
+
+    def test_entries_outside_both_sections_are_ignored(self) -> None:
+        config = self.load(DIAGNOSTICS_LINE)
+        everything = (
+            config["explicit_ips"] + config["explicit_hostnames"]
+            + config["excluded_ips"] + config["excluded_hostnames"]
+        )
+        self.assertNotIn("192.0.2.99", everything)
+        self.assertNotIn("mentioned.example.net", everything)
+
+    def test_file_without_in_scope_section_authorizes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            scope_path = os.path.join(directory, "target_scope.md")
+            with open(scope_path, "w", encoding="utf-8") as scope_file:
+                scope_file.write("*Scope type: local network only*\n- **203.0.113.10** - Stray\n")
+            with mock.patch.object(scope_enforcement, "TARGET_SCOPE_FILE", scope_path):
+                config = scope_enforcement.load_scope_config()
+        self.assertEqual(config["explicit_ips"], [])
 
     def test_diagnostics_line_is_read(self) -> None:
         self.assertTrue(self.load(DIAGNOSTICS_LINE)["diagnostics_any_host"])
@@ -210,6 +251,49 @@ class ScanningTierTests(unittest.TestCase):
                 "scan.example.org", make_config(False)
             )
         self.assertTrue(in_scope)
+
+
+class OutOfScopeTests(unittest.TestCase):
+    """An Out-of-Scope entry is refused for every tool, whatever else is listed."""
+
+    def setUp(self) -> None:
+        self.config = make_config(True)
+        self.config["excluded_ips"] = ["192.0.2.50", "192.168.1.77"]
+        self.config["excluded_hostnames"] = ["vpn.corp.example"]
+        self.config["excluded_cidrs"] = ["198.18.0.0/24"]
+
+    def refused(self, target: str, diagnostic: bool) -> bool:
+        in_scope, _ = scope_enforcement.is_target_in_scope(target, self.config, diagnostic)
+        return not in_scope
+
+    def test_excluded_address_is_refused_even_for_diagnostics(self) -> None:
+        self.assertTrue(self.refused("192.0.2.50", diagnostic=True))
+        self.assertTrue(self.refused("192.0.2.50", diagnostic=False))
+
+    def test_excluded_hostname_is_refused_even_for_diagnostics(self) -> None:
+        self.assertTrue(self.refused("VPN.corp.example", diagnostic=True))
+        self.assertTrue(self.refused("vpn.corp.example", diagnostic=False))
+
+    def test_address_inside_excluded_range_is_refused(self) -> None:
+        self.assertTrue(self.refused("198.18.0.9", diagnostic=True))
+
+    def test_private_range_containing_an_excluded_host_is_refused(self) -> None:
+        self.assertTrue(self.refused("192.168.1.0/24", diagnostic=False))
+
+    def test_other_private_addresses_still_pass(self) -> None:
+        self.assertFalse(self.refused("192.168.1.78", diagnostic=False))
+
+    def test_exclusion_beats_an_in_scope_listing(self) -> None:
+        self.config["explicit_ips"].append("192.0.2.50")
+        self.config["explicit_hostnames"].append("vpn.corp.example")
+        self.assertTrue(self.refused("192.0.2.50", diagnostic=False))
+        self.assertTrue(self.refused("vpn.corp.example", diagnostic=False))
+
+    def test_summary_names_the_exclusions(self) -> None:
+        with mock.patch.object(scope_enforcement, "load_scope_config", return_value=self.config):
+            text = scope_enforcement.get_scope_summary()
+        self.assertIn("vpn.corp.example", text)
+        self.assertIn("192.0.2.50", text)
 
 
 class ListedRangeTests(unittest.TestCase):
