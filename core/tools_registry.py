@@ -11,7 +11,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from types import ModuleType
-from typing import Dict, Any, List, Optional, Callable, Union
+from typing import Dict, Any, List, Optional, Callable, Tuple, Union
 from enum import Enum
 
 class ParameterType(Enum):
@@ -391,6 +391,29 @@ class ToolRegistry:
         """
         return self._tools.get(name)
     
+    def check_scope(self, tool_name: str, parameters: Dict[str, Any]) -> Tuple[bool, str]:
+        """
+        Report whether a tool call's targets are within the authorized scope.
+
+        This applies the same rule that execute_tool enforces, so a caller can
+        learn the outcome before executing.
+
+        Args:
+            tool_name: Name or alias of the tool.
+            parameters: Parameters the tool would be called with.
+
+        Returns:
+            Tuple of (in_scope, reason). The reason is an empty string when the
+            call is in scope or the tool is not registered.
+        """
+        metadata = self.get_tool(tool_name)
+        if metadata is None:
+            return True, ""
+        reason = _find_scope_violation(parameters, metadata)
+        if reason is None:
+            return True, ""
+        return False, reason
+
     def get_available_tools(self, 
                           mode: str = "all", 
                           category: Optional[ToolCategory] = None,
@@ -706,8 +729,15 @@ class ToolRegistry:
 # Categories whose tools accept network targets and must pass scope checks
 _SCOPED_CATEGORIES = {ToolCategory.NETWORK_DIAGNOSTICS, ToolCategory.PENTESTING}
 
+# Tools outside the pentesting category that sweep many hosts. They are held to
+# the scanning scope even when the scope file allows diagnostics against any host.
+_SCANNING_TOOLS = {"scan_local_network"}
+
 # Parameter names treated as network targets
-_TARGET_PARAMS = {"target", "host", "ip", "ip_address", "destination"}
+_TARGET_PARAMS = {"target", "host", "ip", "ip_address", "destination", "network"}
+
+# Longest slice of a rejected value echoed back in an error message
+_MAX_ECHOED_VALUE_CHARS = 80
 
 # Parameter names treated as port specifications
 _PORT_PARAMS = {"ports", "port", "port_range"}
@@ -741,10 +771,14 @@ def _validate_tool_parameters(
         if param_name in _TARGET_PARAMS and isinstance(value, str):
             valid, msg = ErrorRecovery.validate_target(value)
             if not valid:
+                # A malformed tool call can put pages of text here, so quote a slice
+                shown = value[:_MAX_ECHOED_VALUE_CHARS]
+                if len(value) > _MAX_ECHOED_VALUE_CHARS:
+                    shown += "..."
                 return create_error_response(
                     ErrorType.INPUT,
                     ErrorCode.INVALID_TARGET,
-                    f"Invalid target '{value}': {msg}",
+                    f"Invalid target '{shown}': {msg}",
                     tool_name=tool_name,
                 )
 
@@ -761,6 +795,65 @@ def _validate_tool_parameters(
     return None
 
 
+def _scope_tier(metadata: "ToolMetadata") -> Optional[str]:
+    """
+    Decide which scope policy applies to a tool.
+
+    Args:
+        metadata: Tool metadata including name and category.
+
+    Returns:
+        "scanning" for pentesting tools and the sweep tools in _SCANNING_TOOLS,
+        "diagnostic" for the other network diagnostics, or None for a tool that
+        is not scope checked.
+    """
+    if metadata.category == ToolCategory.PENTESTING or metadata.name in _SCANNING_TOOLS:
+        return "scanning"
+    if metadata.category in _SCOPED_CATEGORIES:
+        return "diagnostic"
+    return None
+
+
+def _find_scope_violation(
+    parameters: Dict[str, Any],
+    metadata: "ToolMetadata",
+) -> Optional[str]:
+    """
+    Check every target parameter of a tool call against the scope policy.
+
+    Scanning tools are always held to the scanning scope. Diagnostic tools are
+    held to the same scope unless target_scope.md allows diagnostics against
+    any host.
+
+    Args:
+        parameters: Parameter dict for the tool call.
+        metadata  : Tool metadata including name and category.
+
+    Returns:
+        The reason the first out-of-scope target was refused, or None when
+        every target is in scope or the tool is not scope checked.
+    """
+    from core.scope_enforcement import is_target_in_scope, load_scope_config
+
+    tier = _scope_tier(metadata)
+    if tier is None:
+        return None
+
+    scope_config = load_scope_config()
+
+    for param_name, value in parameters.items():
+        if param_name not in _TARGET_PARAMS or not isinstance(value, str):
+            continue
+
+        in_scope, reason = is_target_in_scope(
+            value, scope_config, diagnostic=(tier == "diagnostic")
+        )
+        if not in_scope:
+            return reason
+
+    return None
+
+
 def _enforce_scope(
     parameters: Dict[str, Any],
     metadata: "ToolMetadata",
@@ -769,8 +862,7 @@ def _enforce_scope(
     """
     Enforce the target scope policy for network and pentesting tools (T3).
 
-    Only applies to tools in NETWORK_DIAGNOSTICS or PENTESTING categories.
-    If the target is outside the authorized scope the call is denied and a
+    If a target is outside the authorized scope the call is denied and a
     descriptive error is returned.
 
     Args:
@@ -782,27 +874,17 @@ def _enforce_scope(
         An error response dict if the target is out of scope, otherwise None.
     """
     from core.error_handling import create_error_response, ErrorType, ErrorCode
-    from core.scope_enforcement import is_target_in_scope, load_scope_config
 
-    if metadata.category not in _SCOPED_CATEGORIES:
+    reason = _find_scope_violation(parameters, metadata)
+    if reason is None:
         return None
 
-    scope_config = load_scope_config()
-
-    for param_name, value in parameters.items():
-        if param_name not in _TARGET_PARAMS or not isinstance(value, str):
-            continue
-
-        in_scope, reason = is_target_in_scope(value, scope_config)
-        if not in_scope:
-            return create_error_response(
-                ErrorType.INPUT,
-                ErrorCode.INVALID_TARGET,
-                f"Scope violation: {reason}",
-                tool_name=tool_name,
-            )
-
-    return None
+    return create_error_response(
+        ErrorType.INPUT,
+        ErrorCode.INVALID_TARGET,
+        f"Scope violation: {reason}",
+        tool_name=tool_name,
+    )
 
 
 def _truncate_tool_output(result: Any, max_chars: int = 8000) -> Any:

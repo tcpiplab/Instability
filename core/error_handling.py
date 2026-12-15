@@ -323,7 +323,7 @@ class ErrorRecovery:
         if re.match(cidr_pattern, target):
             return True, None
         
-        return False, f"Invalid target format: {target}"
+        return False, "expected an IPv4 address, a hostname, or an IPv4 range in CIDR notation"
     
     @staticmethod
     def validate_port(port: Union[str, int]) -> tuple[bool, Optional[str]]:
