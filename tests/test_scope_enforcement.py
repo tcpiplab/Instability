@@ -13,10 +13,11 @@ executed. See docs/mcp_output_and_diagnostic_scope_srd.md.
 """
 
 import os
+import socket
 import sys
 import tempfile
 import unittest
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -294,6 +295,129 @@ class OutOfScopeTests(unittest.TestCase):
             text = scope_enforcement.get_scope_summary()
         self.assertIn("vpn.corp.example", text)
         self.assertIn("192.0.2.50", text)
+
+
+class CanonicalAddressTests(unittest.TestCase):
+    """An address the scope check cannot read the way the tool would is refused."""
+
+    NON_CANONICAL = (
+        "192.168.1.050",   # octal last octet, which ping reads as 192.168.1.40
+        "3232235816",      # 192.168.1.40 as one decimal integer
+        "0xC0A80128",      # 192.168.1.40 as one hexadecimal integer
+        "192.168.296",     # three-part form of 192.168.1.40
+        "8.8.8.08",
+        "::ffff:192.168.1.050",
+        "fe80::zz",
+    )
+
+    def test_non_canonical_forms_are_refused_for_every_tool(self) -> None:
+        for diagnostics_any_host in (True, False):
+            config = make_config(diagnostics_any_host)
+            for target in self.NON_CANONICAL:
+                for diagnostic in (True, False):
+                    in_scope, _ = scope_enforcement.is_target_in_scope(target, config, diagnostic)
+                    self.assertFalse(in_scope, f"{target} diagnostic={diagnostic}")
+
+    def test_non_canonical_forms_cannot_reach_an_excluded_address(self) -> None:
+        config = make_config(True)
+        config["excluded_ips"] = ["192.168.1.40"]
+        for target in ("192.168.1.40", "192.168.1.050", "3232235816", "::ffff:192.168.1.40"):
+            in_scope, _ = scope_enforcement.is_target_in_scope(target, config, diagnostic=True)
+            self.assertFalse(in_scope, target)
+
+    def test_single_address_range_is_compared_as_the_address(self) -> None:
+        in_scope, _ = scope_enforcement.is_target_in_scope("203.0.113.10/32", make_config(False))
+        self.assertTrue(in_scope)
+
+    def test_ipv4_mapped_address_is_compared_as_ipv4(self) -> None:
+        config = make_config(False)
+        in_scope, _ = scope_enforcement.is_target_in_scope("::ffff:192.168.1.9", config)
+        self.assertTrue(in_scope)
+        in_scope, _ = scope_enforcement.is_target_in_scope("::ffff:8.8.8.8", config)
+        self.assertFalse(in_scope)
+
+    def test_ipv6_address_is_refused_for_scanning(self) -> None:
+        in_scope, _ = scope_enforcement.is_target_in_scope("2001:db8::1", make_config(True))
+        self.assertFalse(in_scope)
+
+    def test_empty_target_is_refused(self) -> None:
+        in_scope, _ = scope_enforcement.is_target_in_scope("  ", make_config(True), True)
+        self.assertFalse(in_scope)
+
+    def test_ordinary_hostname_with_digits_is_still_a_hostname(self) -> None:
+        config = make_config(True)
+        for target in ("1.2.3.4.example.com", "host-9.example.org", "8.8.8.1-254"):
+            in_scope, _ = scope_enforcement.is_target_in_scope(target, config, diagnostic=True)
+            self.assertTrue(in_scope, target)
+
+
+def fake_address_info(*addresses: str) -> List[Tuple[Any, ...]]:
+    """Build a socket.getaddrinfo() result for the given addresses."""
+    return [
+        (socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM, 6, "",
+         (address, 0))
+        for address in addresses
+    ]
+
+
+class ResolvedExclusionTests(unittest.TestCase):
+    """A hostname must not reach an excluded address through DNS."""
+
+    def setUp(self) -> None:
+        self.config = make_config(True)
+        self.config["excluded_ips"] = ["192.0.2.50"]
+        self.config["excluded_cidrs"] = ["198.18.0.0/24"]
+
+    def check(self, hostname: str, diagnostic: bool, *addresses: str) -> Tuple[bool, str]:
+        with mock.patch.object(scope_enforcement.socket, "getaddrinfo",
+                               return_value=fake_address_info(*addresses)):
+            return scope_enforcement.is_target_in_scope(hostname, self.config, diagnostic)
+
+    def test_hostname_resolving_to_excluded_address_is_refused(self) -> None:
+        in_scope, reason = self.check("alias.example.net", True, "192.0.2.50")
+        self.assertFalse(in_scope)
+        self.assertIn("192.0.2.50", reason)
+
+    def test_hostname_resolving_into_excluded_range_is_refused(self) -> None:
+        in_scope, _ = self.check("alias.example.net", True, "198.18.0.77")
+        self.assertFalse(in_scope)
+
+    def test_one_excluded_address_among_several_is_enough(self) -> None:
+        in_scope, _ = self.check("alias.example.net", True, "203.0.113.80", "192.0.2.50")
+        self.assertFalse(in_scope)
+
+    def test_ipv4_mapped_resolution_is_compared_as_ipv4(self) -> None:
+        in_scope, _ = self.check("alias.example.net", True, "::ffff:192.0.2.50")
+        self.assertFalse(in_scope)
+
+    def test_listed_hostname_resolving_to_excluded_address_is_refused(self) -> None:
+        in_scope, _ = self.check("scan.example.org", False, "192.0.2.50")
+        self.assertFalse(in_scope)
+
+    def test_hostname_resolving_elsewhere_passes(self) -> None:
+        in_scope, _ = self.check("www.example.com", True, "203.0.113.80", "2001:db8::80")
+        self.assertTrue(in_scope)
+        in_scope, _ = self.check("scan.example.org", False, "203.0.113.10")
+        self.assertTrue(in_scope)
+
+    def test_unresolvable_hostname_is_refused_when_addresses_are_excluded(self) -> None:
+        with mock.patch.object(scope_enforcement.socket, "getaddrinfo",
+                               side_effect=socket.gaierror(8, "not known")):
+            in_scope, reason = scope_enforcement.is_target_in_scope(
+                "nowhere.example.net", self.config, diagnostic=True
+            )
+        self.assertFalse(in_scope)
+        self.assertIn("could not be resolved", reason)
+
+    def test_no_lookup_is_made_when_only_hostnames_are_excluded(self) -> None:
+        config = make_config(True)
+        config["excluded_hostnames"] = ["vpn.corp.example"]
+        with mock.patch.object(scope_enforcement.socket, "getaddrinfo",
+                               side_effect=AssertionError("DNS lookup made")):
+            in_scope, _ = scope_enforcement.is_target_in_scope(
+                "www.example.com", config, diagnostic=True
+            )
+        self.assertTrue(in_scope)
 
 
 class ListedRangeTests(unittest.TestCase):
