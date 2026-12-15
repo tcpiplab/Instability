@@ -6,6 +6,7 @@ the existing v3 architecture and tool registry.
 """
 
 import asyncio
+import json
 import logging
 import sys
 import time
@@ -101,6 +102,212 @@ def _audit_log(session_id: str, tool_name: str, result_status: str) -> None:
     _audit_logger.info(
         f"session={session_id} tool={tool_name} status={result_status}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Result formatting
+# See docs/mcp_output_and_diagnostic_scope_srd.md section 5.1.
+# ---------------------------------------------------------------------------
+
+# Result keys that describe the call rather than what the tool found. They are
+# left out of the JSON fallback so the client sees the findings and little else.
+_BOOKKEEPING_KEYS = frozenset({
+    "success", "silent", "tool_name", "timestamp", "execution_time",
+    "command_executed", "options_used",
+})
+
+
+def _sanitize_text_content(text: Any) -> str:
+    """Replace colons in text, which have crashed the Claude desktop UI.
+
+    Args:
+        text: Value to sanitize. A value that is not a string is converted first.
+
+    Returns:
+        The text with colons replaced by hyphens.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+
+    if ":" in text and len(text.split(":")) >= 6:
+        # Likely contains MAC addresses
+        text = text.replace(":", "-")
+    elif ":" in text:
+        if "::" in text:  # IPv6
+            text = text.replace("::", "--").replace(":", "-")
+        else:
+            text = text.replace(":", " -")
+
+    return text
+
+
+def _sanitize_response_data(data: Any) -> Any:
+    """Apply _sanitize_text_content to every string inside nested tool data.
+
+    Args:
+        data: A dict, list, string or scalar taken from a tool result.
+
+    Returns:
+        A copy of the data with every string value sanitized.
+    """
+    if isinstance(data, dict):
+        return {key: _sanitize_response_data(value) for key, value in data.items()}
+    if isinstance(data, list):
+        return [_sanitize_response_data(item) for item in data]
+    if isinstance(data, str):
+        return _sanitize_text_content(data)
+    return data
+
+
+def _has_content(value: Any) -> bool:
+    """Report whether a result field holds something worth showing.
+
+    Args:
+        value: Field value from a tool result.
+
+    Returns:
+        False for None, blank strings and empty containers, True otherwise.
+    """
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    return True
+
+
+def _data_block(data: Any) -> str:
+    """Render tool data as a fenced JSON block.
+
+    Args:
+        data: JSON-like tool data.
+
+    Returns:
+        A "Data" section. Values that JSON cannot represent are shown through str().
+    """
+    try:
+        rendered = json.dumps(
+            _sanitize_response_data(data), ensure_ascii=True, indent=2, default=str
+        )
+    except (TypeError, ValueError):
+        return f"**Data-** {_sanitize_text_content(str(data))}"
+    return f"**Data-**\n```json\n{rendered}\n```"
+
+
+def _format_success_body(result: Dict[str, Any]) -> str:
+    """Build the body of a successful result from the standard output keys.
+
+    Args:
+        result: Tool result with "success" set to True.
+
+    Returns:
+        The first non-empty value among stdout, raw_output and parsed_data, or
+        an empty string when all three are empty or absent.
+    """
+    for key in ("stdout", "raw_output"):
+        if _has_content(result.get(key)):
+            return f"**Output-**\n```\n{_sanitize_text_content(result[key])}\n```"
+    if _has_content(result.get("parsed_data")):
+        return _data_block(result["parsed_data"])
+    return ""
+
+
+def _error_message_from(result: Dict[str, Any]) -> str:
+    """Find the error message in a failed result.
+
+    Standard results carry it under "error_message". Older tools carry it under
+    "error", either as a string or as a dict with a "message" key.
+
+    Args:
+        result: Tool result with "success" set to False.
+
+    Returns:
+        The error message, or an empty string when the result has none.
+    """
+    message = result.get("error_message")
+    if isinstance(message, str) and message.strip():
+        return message
+    error = result.get("error")
+    if isinstance(error, str) and error.strip():
+        return error
+    if isinstance(error, dict) and _has_content(error.get("message")):
+        return str(error["message"])
+    return ""
+
+
+def _format_failure_body(result: Dict[str, Any]) -> str:
+    """Build the body of a failed result.
+
+    Args:
+        result: Tool result with "success" set to False.
+
+    Returns:
+        Lines for the message, error type, stderr, stdout and exit code. An empty
+        string when the result explains nothing beyond an exit code, so that the
+        caller falls back to showing the whole result.
+    """
+    message = _error_message_from(result)
+    stderr = result.get("stderr")
+    stdout = result.get("stdout")
+    if not (message or _has_content(stderr) or _has_content(stdout)):
+        return ""
+
+    lines = []
+    if message:
+        lines.append(f"Message - {_sanitize_text_content(message)}")
+    if _has_content(result.get("error_type")):
+        lines.append(f"Type - {result['error_type']}")
+    if _has_content(stderr):
+        lines.append(f"Details - {_sanitize_text_content(stderr)}")
+    if _has_content(stdout):
+        lines.append(f"Output - {_sanitize_text_content(stdout)}")
+    if result.get("exit_code") is not None:
+        lines.append(f"Exit Code - {result['exit_code']}")
+    return "\n".join(lines)
+
+
+def format_tool_result(tool_name: str, result: Any) -> str:
+    """Render a tool result as the text returned to the MCP client.
+
+    A dict result always yields its data. When the standard output keys are
+    empty, or the dict has no "success" key, the remaining fields are shown as
+    JSON, so a client never receives a bare "Success" or an unexplained failure.
+
+    Args:
+        tool_name: Name of the tool that produced the result.
+        result: Value returned by the tool, normally a dict.
+
+    Returns:
+        Text for the MCP client.
+    """
+    if not isinstance(result, dict):
+        return f"**Tool-** {tool_name}\n**Result-** {_sanitize_text_content(str(result))}"
+
+    succeeded = result.get("success")
+    manual_commands = result.get("manual_commands_markdown")
+
+    if not succeeded and manual_commands and result.get("error_type") == "security_restriction":
+        return f"**Tool-** {tool_name}\n**Security Restriction Detected**\n\n{manual_commands}"
+
+    if succeeded is True:
+        heading = "**Result-** Success\n"
+        body = _format_success_body(result)
+    elif succeeded is False:
+        heading = "**Error-**\n"
+        body = _format_failure_body(result)
+    else:
+        heading = ""
+        body = ""
+
+    if not body:
+        remaining = {key: value for key, value in result.items() if key not in _BOOKKEEPING_KEYS}
+        body = _data_block(remaining)
+
+    result_text = f"**Tool-** {tool_name}\n{heading}{body}"
+    if succeeded is False and manual_commands:
+        result_text += f"\n\n{manual_commands}"
+    return result_text
 
 
 class InstabilityChatbotMCPServer(Server):
@@ -372,113 +579,16 @@ class InstabilityChatbotMCPServer(Server):
             captured_stderr = stderr_capture.getvalue()
             
             # If the result indicates failure but has no error details, include captured output
-            if isinstance(result, dict) and not result.get("success"):
+            if isinstance(result, dict) and result.get("success") is False:
                 if not result.get("error_message") and not result.get("stderr"):
                     if captured_stderr:
                         result["stderr"] = captured_stderr
                     elif captured_stdout:
                         result["stderr"] = captured_stdout
             
-            if isinstance(result, dict):
-                if result.get("success"):
-                    result_text = f"**Tool-** {tool_name}\n**Result-** Success\n"
-                    if "stdout" in result:
-                        # Sanitize stdout content to prevent colon-related UI crashes
-                        sanitized_stdout = self._sanitize_text_content(result['stdout'])
-                        result_text += f"**Output-**\n```\n{sanitized_stdout}\n```"
-                    elif "raw_output" in result and result["raw_output"]:
-                        # Handle nmap and other tools that return raw command output
-                        sanitized_output = self._sanitize_text_content(result['raw_output'])
-                        result_text += f"**Output-**\n```\n{sanitized_output}\n```"
-                    elif "parsed_data" in result:
-                        import json
-                        try:
-                            # Sanitize parsed_data to prevent Claude desktop UI crashes
-                            sanitized_data = self._sanitize_response_data(result['parsed_data'])
-                            data_str = json.dumps(sanitized_data, ensure_ascii=True, indent=2)
-                            result_text += f"**Data-**\n```json\n{data_str}\n```"
-                        except (TypeError, ValueError):
-                            # Fallback to string representation if JSON serialization fails
-                            sanitized_fallback = self._sanitize_text_content(str(result['parsed_data']))
-                            result_text += f"**Data-** {sanitized_fallback}"
-                else:
-                    # Provide more detailed error information
-                    error_message = result.get('error_message', 'No error message provided')
-                    error_type = result.get('error_type', 'unknown')
-                    stderr = result.get('stderr', '')
-                    exit_code = result.get('exit_code', 'unknown')
-                    
-                    # Check if this is a security restriction with rich markdown commands
-                    if (result.get('error_type') == 'security_restriction' and 
-                        'manual_commands_markdown' in result):
-                        # Display rich markdown manual commands for security restrictions
-                        manual_commands = result['manual_commands_markdown']
-                        result_text = f"**Tool-** {tool_name}\n**Security Restriction Detected**\n\n{manual_commands}"
-                    else:
-                        # Build comprehensive error details for other errors
-                        error_details = []
-                        if error_message and error_message != 'No error message provided':
-                            error_details.append(f"Message - {self._sanitize_text_content(error_message)}")
-                        if error_type and error_type != 'unknown':
-                            error_details.append(f"Type - {error_type}")
-                        if stderr:
-                            error_details.append(f"Details - {self._sanitize_text_content(stderr)}")
-                        if exit_code != 'unknown':
-                            error_details.append(f"Exit Code - {exit_code}")
-                        
-                        if error_details:
-                            detailed_error = "\n".join(error_details)
-                        else:
-                            detailed_error = "Tool failed without providing error details"
-                            
-                        result_text = f"**Tool-** {tool_name}\n**Error-**\n{detailed_error}"
-                        
-                        # If there are manual commands available, add them too
-                        if 'manual_commands_markdown' in result:
-                            result_text += f"\n\n{result['manual_commands_markdown']}"
-            else:
-                sanitized_result = self._sanitize_text_content(str(result))
-                result_text = f"**Tool-** {tool_name}\n**Result-** {sanitized_result}"
-            
+            result_text = format_tool_result(tool_name, result)
+
             return [types.TextContent(type="text", text=result_text)]
             
         except Exception as e:
             return [types.TextContent(type="text", text=f"Tool execution error - {str(e)}")]
-    
-    def _sanitize_response_data(self, data: Any) -> Any:
-        """Sanitize response data to prevent Claude desktop UI crashes"""
-        if isinstance(data, dict):
-            sanitized = {}
-            for key, value in data.items():
-                sanitized[key] = self._sanitize_response_data(value)
-            return sanitized
-        elif isinstance(data, list):
-            return [self._sanitize_response_data(item) for item in data]
-        elif isinstance(data, str):
-            return self._sanitize_text_content(data)
-        else:
-            return data
-    
-    def _sanitize_text_content(self, text: str) -> str:
-        """Sanitize text content to prevent Claude desktop UI crashes"""
-        if not isinstance(text, str):
-            text = str(text)
-        
-        # Replace colons that seem to trigger Claude desktop bugs
-        # Be aggressive about colon replacement to prevent UI crashes
-        
-        # First handle MAC addresses specifically
-        if ":" in text and len(text.split(":")) >= 6:
-            # Likely contains MAC addresses - replace colons with hyphens
-            text = text.replace(":", "-")
-        elif ":" in text:
-            # Replace other colons with safe alternatives
-            # Keep IPv6 addresses readable but use different separator
-            if "::" in text:  # IPv6
-                text = text.replace("::", "--").replace(":", "-")
-            else:
-                # General colon replacement with safe alternative
-                text = text.replace(":", " -")
-        
-        return text
-

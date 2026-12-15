@@ -367,7 +367,7 @@ def traceroute_host(target: str, max_hops: int = 30, timeout: int = 30, silent: 
 
 def test_port_connectivity(target: str, port: int, timeout: int = 5, silent: bool = False) -> Dict[str, Any]:
     """
-    Test connectivity to a specific port on a host.
+    Test whether a TCP port on a host accepts connections. UDP is not tested.
     
     Args:
         target: Host to test (IP or hostname)
@@ -800,7 +800,7 @@ def get_module_tools():
             name="test_port_connectivity",
             function_name="test_port_connectivity",
             module_path="network.layer3_diagnostics",
-            description="Test connectivity to a specific port on a host",
+            description="Test whether a TCP port on a host accepts connections. UDP is not tested.",
             category=ToolCategory.NETWORK_DIAGNOSTICS,
             parameters={
                 "target": ParameterInfo(ParameterType.STRING, required=True, description="Host to test (IP or hostname)"),

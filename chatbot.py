@@ -410,9 +410,10 @@ def validate_tool_call(
 
     Checks performed (T1 + T3):
       1. Tool name must be registered.
-      2. If the tool has a target parameter, check it against the scope
-         policy.  Out-of-scope targets prompt for user confirmation rather
-         than being silently blocked, so the operator stays in control.
+      2. Check the tool's targets against the scope policy, using the same
+         rule that the registry enforces.  Out-of-scope targets prompt for
+         user confirmation rather than being silently blocked, so the
+         operator stays in control.
 
     Args:
         tool_name: Name of the tool the LLM wants to call.
@@ -423,23 +424,21 @@ def validate_tool_call(
         Tuple of (allowed: bool, reason: str).
         *reason* is an empty string when allowed is True.
     """
-    from core.scope_enforcement import is_target_in_scope, load_scope_config
-
     # T1: reject unregistered tool names (blocks prompt-injected fake tool calls)
     metadata = registry.get_tool(tool_name)
     if metadata is None:
         return False, f"Tool '{tool_name}' is not registered"
 
     # T3: scope check for tools that accept a target
-    target = _get_target_from_args(args)
-    if target:
-        scope_config = load_scope_config()
-        in_scope, scope_reason = is_target_in_scope(target, scope_config)
-        if not in_scope:
-            # Let the operator decide rather than silently blocking
-            confirmed = _prompt_out_of_scope_confirmation(tool_name, target, scope_reason)
-            if not confirmed:
-                return False, f"Execution denied: target '{target}' is out of scope and operator declined"
+    in_scope, scope_reason = registry.check_scope(tool_name, args)
+    if not in_scope:
+        target = _get_target_from_args(args) or "unknown"
+        # Let the operator decide rather than silently blocking
+        confirmed = _prompt_out_of_scope_confirmation(tool_name, target, scope_reason)
+        if not confirmed:
+            return False, (
+                f"Execution denied: target '{target}' is out of scope and operator declined"
+            )
 
     return True, ""
 
