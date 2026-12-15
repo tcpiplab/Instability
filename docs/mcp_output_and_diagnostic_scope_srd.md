@@ -196,7 +196,8 @@ For a scanning tool, a hostname is in scope only when the hostname appears in
 `target_scope.md` in a list line of the form `- **hostname** - description`.
 The hostname must contain a dot, so that a one-word bold label elsewhere in the
 file is not read as a hostname. The comparison ignores case and a trailing dot.
-No DNS lookup is made.
+The authorization check makes no DNS lookup. Section 5.4 describes the one case
+in which a hostname is resolved.
 `load_scope_config` returns the listed hostnames under a new key,
 `explicit_hostnames`.
 
@@ -225,6 +226,21 @@ else:
 
 An exclusion applies to diagnostic tools as well as scanning tools, and applies
 even when the same target is also listed under `## In-Scope Targets`.
+
+Two further rules stop a target from reaching an excluded address by another
+route. Both were added on 2026-12-15 after the first implementation was merged.
+
+- **An address must be written canonically.** A numeric target that the Python
+  `ipaddress` module does not accept is refused for every tool. Examples are
+  `192.168.1.050` and `3232235816`, which `ping` reads as 192.168.1.40 while a
+  string comparison does not. A target is treated as numeric when it contains a
+  colon or when its last dot-separated label is a decimal, octal or hexadecimal
+  number. An IPv4-mapped IPv6 address is compared as its IPv4 address.
+- **A hostname is checked against excluded addresses.** When the scope file
+  excludes any address or range, a hostname is resolved and is refused if any
+  resolved address is excluded. A hostname that does not resolve is also
+  refused, because it cannot be shown to avoid the exclusions. When the scope
+  file excludes no address, no lookup is made and behavior is unchanged.
 
 Targets mentioned in any other section of the file have no effect.
 
@@ -268,6 +284,9 @@ diagnostics restricted.
 | DNS is down and a scanning tool is given a listed hostname | In scope, because the check makes no DNS lookup. |
 | A scanning tool is given an unlisted hostname | Out of scope, with a message naming the list format to use. |
 | A target is listed under both In-Scope Targets and Out-of-Scope | Refused. The exclusion wins. |
+| An address has a leading zero or is written as one integer | Refused for every tool, with a message asking for the plain dotted form. |
+| DNS is down, the scope file excludes an address, and a tool is given a hostname | Refused, with a message saying the hostname could not be resolved. |
+| DNS is down and the scope file excludes no address | Unchanged. The tool runs and reports the resolution failure itself. |
 | The scope file has no In-Scope Targets section | No public target is authorized. Private addresses follow the scope type, as today. |
 | A tool returns a value that is not JSON serializable | The formatter falls back to the string form of the result, as today. |
 | A tool returns a dictionary with no recognized keys | The whole dictionary is printed as JSON. |
@@ -304,6 +323,13 @@ configurations built in the test:
 - A private range that contains an excluded host is refused.
 - An exclusion wins over an In-Scope listing of the same target.
 - Targets written outside both sections are ignored.
+- Addresses with a leading zero, in integer form and in three-part form are
+  refused for both tiers, with and without exclusions.
+- A hostname that resolves to an excluded address or into an excluded range is
+  refused, including a hostname listed under In-Scope Targets. The resolver is
+  replaced by a stub.
+- A hostname that does not resolve is refused when an address is excluded.
+- No lookup is made when the scope file excludes only hostnames.
 - `get_scope_summary` mentions the local network in mixed scope.
 
 Manual check by the operator after the change: restart the MCP server, then ask
@@ -315,6 +341,12 @@ scan of 8.8.8.8. The first two must return data and the third must be refused.
 - A listed hostname authorizes whatever address the hostname resolves to when
   the scan runs. The operator accepts that by listing the hostname, so only
   hostnames whose DNS the operator controls should be listed.
+- The hostname check against excluded addresses resolves the hostname once, and
+  the tool resolves it again when it runs. A hostname whose answer changes
+  between the two lookups can still reach an excluded address.
+- With an address excluded, each call that names a hostname waits for one DNS
+  lookup before the tool starts. A dead resolver makes that wait as long as the
+  system resolver's timeout.
 - With the diagnostics line present, a model can ping or trace to any address on
   the internet. Each call sends a handful of packets, and the MCP rate limit
   still applies.
